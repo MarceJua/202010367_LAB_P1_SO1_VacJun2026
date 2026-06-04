@@ -1,9 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
 )
 
 // runCommand es una función auxiliar para ejecutar comandos en la terminal de Linux
@@ -58,6 +65,26 @@ func loadKernelModule() {
 	}
 }
 
+// Estructuras para deserializar el JSON de /proc
+type Process struct {
+	PID         int     `json:"PID"`
+	Name        string  `json:"Name"`
+	Cmdline     string  `json:"Cmdline"`
+	VSZ         int     `json:"vsz"`
+	RSS         int     `json:"rss"`
+	MemoryUsage float64 `json:"Memory_Usage"`
+	CPUUsage    float64 `json:"CPU_Usage"`
+}
+
+type Telemetry struct {
+	Totalram  int       `json:"Totalram"`
+	Freeram   int       `json:"Freeram"`
+	Procs     int       `json:"Procs"`
+	Processes []Process `json:"Processes"`
+}
+
+var ctx = context.Background()
+
 func main() {
 	fmt.Println("=== Iniciando Daemon Gestor de Contenedores ===")
 
@@ -66,8 +93,47 @@ func main() {
 	loadKernelModule()
 
 	fmt.Println("===============================================")
-	fmt.Println("Fase de inicialización completada.")
+	fmt.Println("Fase de inicialización completada. Conectando a Valkey...")
 
-	// TODO: Aquí agregaremos el Loop principal de 20 a 60 segundos
-	// para leer /proc, escribir en Valkey y eliminar contenedores.
+	// Configurar conexión a Valkey (puerto 6379 por defecto)
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     "localhost:6379",
+		Password: "", // Sin contraseña
+		DB:       0,
+	})
+
+	// Loop principal (Ejecución configurada a 20 segundos)
+	for {
+		time.Sleep(20 * time.Second)
+		fmt.Println("\n--- Iniciando ciclo de monitoreo ---")
+
+		// 1. Lectura del archivo en /proc
+		data, err := os.ReadFile("/proc/continfo_pr1_so1_202010367")
+		if err != nil {
+			log.Printf("Error leyendo /proc: %v\n", err)
+			continue
+		}
+
+		// 2. Deserialización del contenido
+		var tel Telemetry
+		err = json.Unmarshal(data, &tel)
+		if err != nil {
+			log.Printf("Error parseando JSON: %v\n", err)
+			continue
+		}
+
+		fmt.Printf("Lectura exitosa: RAM Total: %d, RAM Libre: %d, Procesos Totales: %d\n", tel.Totalram, tel.Freeram, tel.Procs)
+
+		// 3. Almacenamiento en Valkey
+		// Usamos el timestamp actual como clave para guardar el historial
+		timestamp := time.Now().Format(time.RFC3339)
+		err = rdb.Set(ctx, "telemetry:"+timestamp, string(data), 0).Err()
+		if err != nil {
+			log.Printf("Error escribiendo en Valkey: %v\n", err)
+		} else {
+			fmt.Println("Datos de telemetría guardados en Valkey correctamente.")
+		}
+
+		// TODO: Análisis para la gestión y eliminación de contenedores
+	}
 }
