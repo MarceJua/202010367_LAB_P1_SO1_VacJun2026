@@ -7,6 +7,9 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -83,6 +86,126 @@ type Telemetry struct {
 	Processes []Process `json:"Processes"`
 }
 
+// Estructura auxiliar para cruzar Docker con /proc
+type DockerContainer struct {
+	ID       string
+	Image    string
+	Command  string
+	Type     string // "Alto" o "Bajo"
+	ProcInfo Process
+}
+
+func gestionarContenedores(tel Telemetry) {
+	fmt.Println("  [Analizando reglas de negocio para contenedores...]")
+
+	// 1. Obtener contenedores activos desde Docker (ID|Image|Command|PID)
+	out, err := exec.Command("bash", "-c", `docker ps --format "{{.ID}}|{{.Image}}|{{.Command}}" | grep -v "grafana" | grep -v "valkey"`).Output()
+	if err != nil {
+		log.Printf("  Error obteniendo contenedores (o no hay contenedores): %v\n", err)
+		return
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	var activos []DockerContainer
+	countAlto := 0
+	countBajo := 0
+
+	// 2. Mapear contenedores y clasificarlos
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) >= 3 {
+			id := parts[0]
+			image := parts[1]
+			command := strings.Trim(parts[2], "\"")
+
+			// Clasificar el tipo basado en la imagen/comando
+			tipo := "Bajo"
+			if strings.Contains(image, "go-client") || strings.Contains(command, "bc") {
+				tipo = "Alto"
+				countAlto++
+			} else {
+				countBajo++
+			}
+
+			// Buscar su PID en Docker para cruzarlo con el JSON del Kernel
+			pidOut, _ := exec.Command("bash", "-c", fmt.Sprintf("docker inspect -f '{{.State.Pid}}' %s", id)).Output()
+			pidStr := strings.TrimSpace(string(pidOut))
+			pid, _ := strconv.Atoi(pidStr)
+
+			// Buscar las métricas de este PID en el JSON que leímos de /proc
+			var metrics Process
+			for _, p := range tel.Processes {
+				if p.PID == pid {
+					metrics = p
+					break
+				}
+			}
+
+			activos = append(activos, DockerContainer{
+				ID:       id,
+				Image:    image,
+				Command:  command,
+				Type:     tipo,
+				ProcInfo: metrics,
+			})
+		}
+	}
+
+	// 3. Evaluar si es necesario eliminar
+	// Solo eliminaremos si tenemos MÁS del mínimo requerido por el enunciado
+	if countAlto <= 2 && countBajo <= 3 {
+		fmt.Printf("  Estado estable. Contenedores Alto: %d/2, Bajo: %d/3. No se elimina ninguno.\n", countAlto, countBajo)
+		return
+	}
+
+	// 4. ORDENAMIENTO ESTRICTO SEGÚN EL ENUNCIADO
+	// Uso de RAM -> VSZ -> RSS -> Uso de CPU
+	sort.Slice(activos, func(i, j int) bool {
+		if activos[i].ProcInfo.MemoryUsage != activos[j].ProcInfo.MemoryUsage {
+			return activos[i].ProcInfo.MemoryUsage > activos[j].ProcInfo.MemoryUsage
+		}
+		if activos[i].ProcInfo.VSZ != activos[j].ProcInfo.VSZ {
+			return activos[i].ProcInfo.VSZ > activos[j].ProcInfo.VSZ
+		}
+		if activos[i].ProcInfo.RSS != activos[j].ProcInfo.RSS {
+			return activos[i].ProcInfo.RSS > activos[j].ProcInfo.RSS
+		}
+		return activos[i].ProcInfo.CPUUsage > activos[j].ProcInfo.CPUUsage
+	})
+
+	// 5. Ejecutar eliminación protegiendo las restricciones
+	for _, c := range activos {
+		// Verificar si al eliminar este contenedor violamos la restricción
+		if c.Type == "Alto" && countAlto <= 2 {
+			continue // No podemos eliminarlo, pasamos al siguiente candidato
+		}
+		if c.Type == "Bajo" && countBajo <= 3 {
+			continue // No podemos eliminarlo, pasamos al siguiente candidato
+		}
+
+		// Si pasa las validaciones, procedemos a eliminar al mayor consumidor
+		fmt.Printf("  [ACCION] Eliminando contenedor %s (Tipo: %s) por alto consumo: RAM=%.2f%%, VSZ=%d, CPU=%.2f%%\n", 
+			c.ID, c.Type, c.ProcInfo.MemoryUsage, c.ProcInfo.VSZ, c.ProcInfo.CPUUsage)
+
+		err := runCommand(fmt.Sprintf("docker rm -f %s", c.ID))
+		if err != nil {
+			fmt.Printf("  Error eliminando contenedor %s: %v\n", c.ID, err)
+		} else {
+			// Restamos del contador para las siguientes validaciones del loop
+			if c.Type == "Alto" {
+				countAlto--
+			} else {
+				countBajo--
+			}
+			// En este ejemplo, eliminamos solo 1 excedente por ciclo de monitoreo
+			break
+		}
+	}
+}
+
 var ctx = context.Background()
 
 func main() {
@@ -134,6 +257,7 @@ func main() {
 			fmt.Println("Datos de telemetría guardados en Valkey correctamente.")
 		}
 
-		// TODO: Análisis para la gestión y eliminación de contenedores
+		// 4. Análisis para la gestión y eliminación de contenedores
+		gestionarContenedores(tel)
 	}
 }
