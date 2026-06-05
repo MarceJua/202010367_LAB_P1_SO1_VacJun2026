@@ -7,9 +7,11 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -65,6 +67,20 @@ func loadKernelModule() {
 		log.Printf("Advertencia al cargar módulo: %v\n", err)
 	} else {
 		fmt.Println("  -> Módulo cargado en el kernel.")
+	}
+}
+
+// 4. Finalización del servicio: Eliminar el cronjob de forma segura
+func cleanupCronjob() {
+	fmt.Println("\n=== Capturando señal de salida ===")
+	fmt.Println("[5/5] Finalizando servicio: Eliminando cronjob para evitar sobrecarga...")
+	scriptPath := "/home/marcelo/202010367_LAB_SO1_VacJun2026/bash_scripts/generador.sh"
+	cleanupCmd := fmt.Sprintf(`crontab -l 2>/dev/null | grep -v "%s" | crontab -`, scriptPath)
+	err := runCommand(cleanupCmd)
+	if err != nil {
+		log.Printf("  Error al limpiar el cronjob: %v\n", err)
+	} else {
+		fmt.Println("  -> Cronjob removido del sistema operativo exitosamente.")
 	}
 }
 
@@ -224,6 +240,15 @@ func main() {
 		Password: "", // Sin contraseña
 		DB:       0,
 	})
+
+	// Captura asíncrona de señales de finalización (Ctrl+C o SIGTERM)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		cleanupCronjob()
+		os.Exit(0)
+	}()
 
 	// Loop principal (Ejecución configurada a 20 segundos)
 	for {
