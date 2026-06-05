@@ -242,6 +242,9 @@ func main() {
 		DB:       0,
 	})
 
+	//Inicializar el contador a 0 una unica vez al arrancar
+	rdb.Set(ctx, "telemetria:eliminados", 0, 0)
+
 	// Captura asíncrona de señales de finalización (Ctrl+C o SIGTERM)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
@@ -284,10 +287,7 @@ func main() {
 		// PREPARAR DATOS PARA GRAFANA (PIE CHARTS Y CONTADOR)
 		// ==========================================
 
-		// 1. Inicializar el contador en 0
-		rdb.Set(ctx, "telemetria:eliminados", 0, 0)
-
-		// 2. Ordenar todos los procesos por RAM y sacar el Top 5
+		// 1. Ordenar todos los procesos por RAM y sacar el Top 5
 		procsRAM := append([]Process(nil), tel.Processes...) // Clonamos la lista
 		sort.Slice(procsRAM, func(i, j int) bool {
 			return procsRAM[i].MemoryUsage > procsRAM[j].MemoryUsage
