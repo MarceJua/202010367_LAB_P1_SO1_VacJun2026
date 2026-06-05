@@ -111,7 +111,7 @@ type DockerContainer struct {
 	ProcInfo Process
 }
 
-func gestionarContenedores(tel Telemetry) {
+func gestionarContenedores(tel Telemetry, rdb *redis.Client) {
 	fmt.Println("  [Analizando reglas de negocio para contenedores...]")
 
 	// 1. Obtener contenedores activos desde Docker (ID|Image|Command|PID)
@@ -210,6 +210,7 @@ func gestionarContenedores(tel Telemetry) {
 		if err != nil {
 			fmt.Printf("  Error eliminando contenedor %s: %v\n", c.ID, err)
 		} else {
+			rdb.Incr(ctx, "telemetria:eliminados")
 			// Restamos del contador para las siguientes validaciones del loop
 			if c.Type == "Alto" {
 				countAlto--
@@ -276,6 +277,48 @@ func main() {
 		// Usamos el timestamp actual como clave para guardar el historial
 		timestamp := time.Now().Format(time.RFC3339)
 		err = rdb.Set(ctx, "telemetry:"+timestamp, string(data), 0).Err()
+		// Guardamos la foto actual para grafana
+		rdb.Set(ctx, "telemetria:actual", string(data), 0)
+
+		// ==========================================
+		// PREPARAR DATOS PARA GRAFANA (PIE CHARTS Y CONTADOR)
+		// ==========================================
+
+		// 1. Inicializar el contador en 0
+		rdb.Set(ctx, "telemetria:eliminados", 0, 0)
+
+		// 2. Ordenar todos los procesos por RAM y sacar el Top 5
+		procsRAM := append([]Process(nil), tel.Processes...) // Clonamos la lista
+		sort.Slice(procsRAM, func(i, j int) bool {
+			return procsRAM[i].MemoryUsage > procsRAM[j].MemoryUsage
+		})
+
+		top5RAM := make(map[string]float64)
+		for i := 0; i < 5 && i < len(procsRAM); i++ {
+			label := fmt.Sprintf("%d - %s", procsRAM[i].PID, procsRAM[i].Name)
+			top5RAM[label] = procsRAM[i].MemoryUsage
+		}
+
+		// 3. Ordenar todos los procesos por CPU y sacar el Top 5
+		procsCPU := append([]Process(nil), tel.Processes...)
+		sort.Slice(procsCPU, func(i, j int) bool {
+			return procsCPU[i].CPUUsage > procsCPU[j].CPUUsage
+		})
+
+		top5CPU := make(map[string]float64)
+		for i := 0; i < 5 && i < len(procsCPU); i++ {
+			label := fmt.Sprintf("%d - %s", procsCPU[i].PID, procsCPU[i].Name)
+			top5CPU[label] = procsCPU[i].CPUUsage
+		}
+
+		// 4. Enviar a Valkey
+		jsonRAM, _ := json.Marshal(top5RAM)
+		jsonCPU, _ := json.Marshal(top5CPU)
+		rdb.Set(ctx, "telemetria:top5_ram", string(jsonRAM), 0)
+		rdb.Set(ctx, "telemetria:top5_cpu", string(jsonCPU), 0)
+		// ==========================================
+
+
 		if err != nil {
 			log.Printf("Error escribiendo en Valkey: %v\n", err)
 		} else {
@@ -283,6 +326,6 @@ func main() {
 		}
 
 		// 4. Análisis para la gestión y eliminación de contenedores
-		gestionarContenedores(tel)
+		gestionarContenedores(tel, rdb)
 	}
 }
