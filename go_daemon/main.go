@@ -53,7 +53,6 @@ func setupCronjob() {
 	err := runCommand(cronCmd)
 	if err != nil {
 		log.Printf("Advertencia: %v\n", err)
-	} else {
 		fmt.Println("  -> Cronjob configurado exitosamente.")
 	}
 }
@@ -70,7 +69,24 @@ func loadKernelModule() {
 	}
 }
 
-// 4. Finalización del servicio: Eliminar el cronjob de forma segura
+// 4 Levantar los 5 contenedores fijos obligatorios
+func spawnBaseContainers() {
+	fmt.Println("[+] Generando los 5 contenedores base fijos (3 Bajos, 2 Altos)...")
+
+	// Crear 3 de bajo consumo
+	for i := 0; i < 3; i++ {
+		runCommand("docker run -d alpine sleep 240")
+	}
+
+	// Crear 2 de alto consumo
+	for i := 0; i < 2; i++ {
+		runCommand("docker run -d roldyoran/go-client")
+	}
+
+	fmt.Println("  -> Contenedores base creados exitosamente.")
+}
+
+// 5. Finalización del servicio: Eliminar el cronjob de forma segura
 func cleanupCronjob() {
 	fmt.Println("\n=== Capturando señal de salida ===")
 	fmt.Println("[5/5] Finalizando servicio: Eliminando cronjob para evitar sobrecarga...")
@@ -231,6 +247,7 @@ func main() {
 	startInfrastructure()
 	setupCronjob()
 	loadKernelModule()
+	spawnBaseContainers()
 
 	fmt.Println("===============================================")
 	fmt.Println("Fase de inicialización completada. Conectando a Valkey...")
