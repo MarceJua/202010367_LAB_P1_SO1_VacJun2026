@@ -300,41 +300,69 @@ func main() {
 		// Guardamos la foto actual para grafana
 		rdb.Set(ctx, "telemetria:actual", string(data), 0)
 
+		// Crear un flujo de historial (Stream) para la gráfica Time Series
+		rdb.XAdd(ctx, &redis.XAddArgs{
+			Stream: "telemetria:historial_ram",
+			MaxLen: 100, // Guarda los últimos 100 puntos para no saturar la RAM
+			Values: map[string]interface{}{
+				"Totalram": tel.Totalram,
+				"Freeram":  tel.Freeram,
+			},
+		})
+
 		// ==========================================
 		// PREPARAR DATOS PARA GRAFANA (PIE CHARTS Y CONTADOR)
 		// ==========================================
 
-		// 1. Ordenar todos los procesos por RAM y sacar el Top 5
-		procsRAM := append([]Process(nil), tel.Processes...) // Clonamos la lista
-		sort.Slice(procsRAM, func(i, j int) bool {
-			return procsRAM[i].MemoryUsage > procsRAM[j].MemoryUsage
-		})
+		// 0. Crear una lista filtrada SOLO con procesos que parezcan contenedores
+		var procsFiltrados []Process
+		for _, p := range tel.Processes {
+			cmd := strings.ToLower(p.Cmdline)
+			name := strings.ToLower(p.Name)
+			
+			// Filtro muy específico para Docker (go-client, bc, sleep, sh)
+			if strings.Contains(cmd, "client") || strings.Contains(cmd, "bc") || strings.Contains(cmd, "sleep") ||
+				strings.Contains(name, "client") || strings.Contains(name, "sh") || strings.Contains(name, "bc") || strings.Contains(name, "sleep") {
+				procsFiltrados = append(procsFiltrados, p)
+			}
+		}
 
+		// Inicializamos diccionarios vacíos por si no hay contenedores
 		top5RAM := make(map[string]float64)
-		for i := 0; i < 5 && i < len(procsRAM); i++ {
-			label := fmt.Sprintf("%d - %s", procsRAM[i].PID, procsRAM[i].Name)
-			top5RAM[label] = procsRAM[i].MemoryUsage
-		}
-
-		// 3. Ordenar todos los procesos por CPU y sacar el Top 5
-		procsCPU := append([]Process(nil), tel.Processes...)
-		sort.Slice(procsCPU, func(i, j int) bool {
-			return procsCPU[i].CPUUsage > procsCPU[j].CPUUsage
-		})
-
 		top5CPU := make(map[string]float64)
-		for i := 0; i < 5 && i < len(procsCPU); i++ {
-			label := fmt.Sprintf("%d - %s", procsCPU[i].PID, procsCPU[i].Name)
-			top5CPU[label] = procsCPU[i].CPUUsage
+
+		// Solo procesamos si encontramos contenedores en este ciclo
+		if len(procsFiltrados) > 0 {
+			// 1. Ordenar procesos FILTRADOS por RAM y sacar el Top 5
+			procsRAM := append([]Process(nil), procsFiltrados...)
+			sort.Slice(procsRAM, func(i, j int) bool {
+				return procsRAM[i].MemoryUsage > procsRAM[j].MemoryUsage
+			})
+
+			for i := 0; i < 5 && i < len(procsRAM); i++ {
+				label := fmt.Sprintf("%d - %s", procsRAM[i].PID, procsRAM[i].Name)
+				top5RAM[label] = procsRAM[i].MemoryUsage
+			}
+
+			// 2. Ordenar procesos FILTRADOS por CPU y sacar el Top 5
+			procsCPU := append([]Process(nil), procsFiltrados...)
+			sort.Slice(procsCPU, func(i, j int) bool {
+				return procsCPU[i].CPUUsage > procsCPU[j].CPUUsage
+			})
+
+			for i := 0; i < 5 && i < len(procsCPU); i++ {
+				label := fmt.Sprintf("%d - %s", procsCPU[i].PID, procsCPU[i].Name)
+				top5CPU[label] = procsCPU[i].CPUUsage
+			}
 		}
 
-		// 4. Enviar a Valkey
+		// 3. Enviar a Valkey (Si el map está vacío, enviará '{}', limpiando Grafana)
 		jsonRAM, _ := json.Marshal(top5RAM)
 		jsonCPU, _ := json.Marshal(top5CPU)
 		rdb.Set(ctx, "telemetria:top5_ram", string(jsonRAM), 0)
 		rdb.Set(ctx, "telemetria:top5_cpu", string(jsonCPU), 0)
-		// ==========================================
 
+		// ==========================================
 
 		if err != nil {
 			log.Printf("Error escribiendo en Valkey: %v\n", err)
